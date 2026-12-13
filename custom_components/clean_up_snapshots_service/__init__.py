@@ -83,6 +83,17 @@ def _sort_key(backup):
     return backup.date.replace(tzinfo=timezone.utc)
 
 
+def _is_api_error_response(err):
+    """Return True if Supervisor sent a JSON error body.
+
+    The pre-migration code read every response as JSON: a JSON error was
+    handled as an API error, while a non-JSON body (e.g. a plain-text 401)
+    raised an aiohttp ClientError. aiohasupervisor only sets a message or a
+    keyed subclass when the error body was JSON, so use that to tell them apart.
+    """
+    return err.error_key is not None or bool(err.args)
+
+
 class CleanUpSnapshots:
     def __init__(self, hass, options):
         self._hass = hass
@@ -96,6 +107,17 @@ class CleanUpSnapshots:
             _LOGGER.error("Client timeout error on GET /backups", exc_info=True)
             raise HassioAPIError("Client timeout on GET /backups")
         except (SupervisorConnectionError, SupervisorResponseError) as err:
+            _LOGGER.error("Client error on calling GET /backups", exc_info=True)
+            raise HassioAPIError("Client error on calling GET /backups %s" % err)
+        except SupervisorError as err:
+            if _is_api_error_response(err):
+                _LOGGER.error(
+                    "Unknown exception thrown when calling GET /backups ",
+                    exc_info=True,
+                )
+                raise HassioAPIError(
+                    "Unknown exception thrown when calling GET /backups %s" % err
+                )
             _LOGGER.error("Client error on calling GET /backups", exc_info=True)
             raise HassioAPIError("Client error on calling GET /backups %s" % err)
         except Exception as err:
@@ -120,16 +142,19 @@ class CleanUpSnapshots:
                 raise HassioAPIError(
                     "Client timeout on DELETE /backups/%s" % snapshot.slug
                 )
-            except (SupervisorConnectionError, SupervisorResponseError) as err:
+            except SupervisorError as err:
+                if not isinstance(
+                    err, (SupervisorConnectionError, SupervisorResponseError)
+                ) and _is_api_error_response(err):
+                    # Supervisor answered with a JSON error: log and carry on.
+                    _LOGGER.warning(
+                        "Failed to delete snapshot %s: %s", snapshot.slug, str(err)
+                    )
+                    continue
                 _LOGGER.error("Client error on calling DELETE /backups", exc_info=True)
                 raise HassioAPIError(
                     "Client error on calling DELETE /backups/%s %s"
                     % (snapshot.slug, err)
-                )
-            except SupervisorError as err:
-                # Supervisor answered with an error status: log and carry on.
-                _LOGGER.warning(
-                    "Failed to delete snapshot %s: %s", snapshot.slug, str(err)
                 )
             except Exception as err:
                 _LOGGER.error(

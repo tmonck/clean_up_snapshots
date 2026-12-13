@@ -6,12 +6,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohasupervisor import (
+    SupervisorAuthenticationError,
     SupervisorBadRequestError,
     SupervisorConnectionError,
     SupervisorError,
+    SupervisorForbiddenError,
     SupervisorResponseError,
+    SupervisorServiceUnavailableError,
     SupervisorTimeoutError,
 )
+from aiohasupervisor.exceptions import BackupRestoreUnknownError
 from homeassistant.components.hassio.handler import HassioAPIError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -82,6 +86,19 @@ async def test_async_get_snapshots(hass: HomeAssistant, supervisor_client):
 
 
 @pytest.mark.parametrize(
+    "error", [SupervisorAuthenticationError, SupervisorForbiddenError, SupervisorError]
+)
+async def test_async_get_snapshots_non_json_error_is_client_error(
+    hass: HomeAssistant, supervisor_client, error
+):
+    # No message: Supervisor's error body was not JSON.
+    supervisor_client.backups.list.side_effect = error()
+    thing = CleanUpSnapshots(hass, None)
+    with pytest.raises(HassioAPIError, match="Client error on calling GET /backups"):
+        await thing.async_get_snapshots()
+
+
+@pytest.mark.parametrize(
     "error, error_message, log_message",
     [
         (
@@ -130,15 +147,21 @@ async def test_async_remove_snapshots_calls_api_for_stale_snapshots(
     assert removed_slugs(supervisor_client) == [b.slug for b in backups]
 
 
-async def test_async_remove_snapshots_warns_and_continues_when_rejected(
-    hass: HomeAssistant, supervisor_client, caplog
-):
-    backups = load_backups()[0:3]
-    supervisor_client.backups.remove_backup.side_effect = [
+@pytest.mark.parametrize(
+    "rejection",
+    [
         SupervisorBadRequestError("nope"),
-        None,
-        None,
-    ]
+        SupervisorServiceUnavailableError("busy"),
+        SupervisorError("generic json error"),
+        BackupRestoreUnknownError(),
+    ],
+)
+async def test_async_remove_snapshots_warns_and_continues_when_rejected(
+    hass: HomeAssistant, supervisor_client, caplog, rejection
+):
+    # Supervisor answered with a JSON error body: warn and carry on, like master.
+    backups = load_backups()[0:3]
+    supervisor_client.backups.remove_backup.side_effect = [rejection, None, None]
     thing = CleanUpSnapshots(hass, {})
     await thing.async_remove_snapshots(backups)
     assert removed_slugs(supervisor_client) == [b.slug for b in backups]
@@ -149,22 +172,37 @@ async def test_async_remove_snapshots_warns_and_continues_when_rejected(
     "error, error_message, log_message",
     [
         (
-            SupervisorTimeoutError,
+            SupervisorTimeoutError("boom"),
             "Client timeout on DELETE /backups",
             "timeout error on DELETE /backups",
         ),
         (
-            SupervisorConnectionError,
+            SupervisorConnectionError("boom"),
             "Client error on calling DELETE /backups",
             "Client error on calling DELETE /backups",
         ),
         (
-            SupervisorResponseError,
+            SupervisorResponseError("boom"),
             "Client error on calling DELETE /backups",
             "Client error on calling DELETE /backups",
         ),
         (
-            KeyError,
+            SupervisorAuthenticationError(),
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            SupervisorForbiddenError(),
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            SupervisorError(),
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            KeyError("boom"),
             "Unknown exception thrown when calling DELETE /backups",
             "Unknown exception thrown when calling DELETE /backups",
         ),
@@ -174,7 +212,7 @@ async def test_async_remove_snapshots_logs_error_and_raises(
     hass: HomeAssistant, supervisor_client, caplog, error, error_message, log_message
 ):
     backups = load_backups()[0:2]
-    supervisor_client.backups.remove_backup.side_effect = error("boom")
+    supervisor_client.backups.remove_backup.side_effect = error
     thing = CleanUpSnapshots(hass, {})
     with pytest.raises(HassioAPIError, match=error_message):
         await thing.async_remove_snapshots(backups)
