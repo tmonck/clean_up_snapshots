@@ -3,15 +3,20 @@ Support for automating the deletion of snapshots.
 """
 
 import logging
-from datetime import timezone
+from datetime import timedelta, timezone
 
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
-from aiohasupervisor import SupervisorError
+from aiohasupervisor import (
+    SupervisorConnectionError,
+    SupervisorError,
+    SupervisorResponseError,
+    SupervisorTimeoutError,
+)
 from homeassistant.components.hassio import get_supervisor_client
+from homeassistant.components.hassio.handler import HassioAPIError
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.hassio import is_hassio
 from homeassistant.helpers.typing import ConfigType
 
@@ -65,14 +70,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     return True
 
 
-def _backup_date(backup):
-    """Return the backup date, treating naive datetimes as UTC."""
-    if backup.date.tzinfo is None:
+def _sort_key(backup):
+    """Sort key matching the pre-migration behaviour.
+
+    Dates that are not UTC have their tzinfo replaced with UTC (the wall-clock
+    time is kept and any offset is ignored), as the old dateutil code did.
+    """
+    if backup.date.utcoffset() != timedelta(0):
         _LOGGER.info(
-            "Naive DateTime found for snapshot %s, treating as UTC", backup.slug
+            "Naive DateTime found for snapshot %s, setting to UTC...", backup.slug
         )
-        return backup.date.replace(tzinfo=timezone.utc)
-    return backup.date
+    return backup.date.replace(tzinfo=timezone.utc)
 
 
 class CleanUpSnapshots:
@@ -84,29 +92,55 @@ class CleanUpSnapshots:
         _LOGGER.info("Calling get snapshots")
         try:
             return await get_supervisor_client(self._hass).backups.list()
-        except SupervisorError as err:
-            _LOGGER.error("Error listing backups from Supervisor", exc_info=True)
-            raise HomeAssistantError(
-                "Error listing backups from Supervisor: %s" % err
-            ) from err
+        except SupervisorTimeoutError:
+            _LOGGER.error("Client timeout error on GET /backups", exc_info=True)
+            raise HassioAPIError("Client timeout on GET /backups")
+        except (SupervisorConnectionError, SupervisorResponseError) as err:
+            _LOGGER.error("Client error on calling GET /backups", exc_info=True)
+            raise HassioAPIError("Client error on calling GET /backups %s" % err)
+        except Exception as err:
+            _LOGGER.error(
+                "Unknown exception thrown when calling GET /backups ", exc_info=True
+            )
+            raise HassioAPIError(
+                "Unknown exception thrown when calling GET /backups %s" % err
+            )
 
     async def async_remove_snapshots(self, stale_snapshots):
-        client = get_supervisor_client(self._hass)
         for snapshot in stale_snapshots:
             _LOGGER.info("Attempting to remove snapshot: slug=%s", snapshot.slug)
+
+            # call hassio API deletion
             try:
+                client = get_supervisor_client(self._hass)
                 await client.backups.remove_backup(snapshot.slug)
+                _LOGGER.info("Deleted snapshot %s", snapshot.slug)
+            except SupervisorTimeoutError:
+                _LOGGER.error("Client timeout error on DELETE /backups", exc_info=True)
+                raise HassioAPIError(
+                    "Client timeout on DELETE /backups/%s" % snapshot.slug
+                )
+            except (SupervisorConnectionError, SupervisorResponseError) as err:
+                _LOGGER.error("Client error on calling DELETE /backups", exc_info=True)
+                raise HassioAPIError(
+                    "Client error on calling DELETE /backups/%s %s"
+                    % (snapshot.slug, err)
+                )
             except SupervisorError as err:
+                # Supervisor answered with an error status: log and carry on.
+                _LOGGER.warning(
+                    "Failed to delete snapshot %s: %s", snapshot.slug, str(err)
+                )
+            except Exception as err:
                 _LOGGER.error(
-                    "Error removing backup %s from Supervisor",
-                    snapshot.slug,
+                    "Unknown exception thrown when calling DELETE /backups/%s"
+                    % snapshot.slug,
                     exc_info=True,
                 )
-                raise HomeAssistantError(
-                    "Error removing backup %s from Supervisor: %s"
+                raise HassioAPIError(
+                    "Unknown exception thrown when calling DELETE /backups/%s %s"
                     % (snapshot.slug, err)
-                ) from err
-            _LOGGER.info("Deleted snapshot %s", snapshot.slug)
+                )
 
     async def async_handle_clean_up(self, call):
         # Allow the service call override the configuration.
@@ -124,14 +158,14 @@ class CleanUpSnapshots:
         snapshots = await self.async_get_snapshots()
         _LOGGER.debug("Snapshots: %s", snapshots)
 
-        if not snapshots:
+        # filter the snapshots
+        if snapshots is not None:
+            if len(snapshots) <= num_to_keep:
+                _LOGGER.info("Backup count below the desired count %d" % num_to_keep)
+                return
+            snapshots = sorted(snapshots, key=_sort_key, reverse=True)
+            stale_snapshots = snapshots[num_to_keep:]
+            _LOGGER.debug("Stale Snapshots: %s" % stale_snapshots)
+            await self.async_remove_snapshots(stale_snapshots)
+        else:
             _LOGGER.info("No snapshots found.")
-            return
-        if len(snapshots) <= num_to_keep:
-            _LOGGER.info("Backup count below the desired count %d" % num_to_keep)
-            return
-
-        snapshots = sorted(snapshots, key=_backup_date, reverse=True)
-        stale_snapshots = snapshots[num_to_keep:]
-        _LOGGER.debug("Stale Snapshots: %s" % stale_snapshots)
-        await self.async_remove_snapshots(stale_snapshots)

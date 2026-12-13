@@ -1,12 +1,20 @@
 """Tests of __init__.py"""
 
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from aiohasupervisor import SupervisorError, SupervisorTimeoutError
+from aiohasupervisor import (
+    SupervisorBadRequestError,
+    SupervisorConnectionError,
+    SupervisorError,
+    SupervisorResponseError,
+    SupervisorTimeoutError,
+)
+from homeassistant.components.hassio.handler import HassioAPIError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.clean_up_snapshots_service import (
     CleanUpSnapshots,
@@ -73,15 +81,44 @@ async def test_async_get_snapshots(hass: HomeAssistant, supervisor_client):
     assert [b.slug for b in result] == [b.slug for b in load_backups()]
 
 
-@pytest.mark.parametrize("error", [SupervisorError, SupervisorTimeoutError])
+@pytest.mark.parametrize(
+    "error, error_message, log_message",
+    [
+        (
+            SupervisorTimeoutError,
+            "Client timeout on GET /backups",
+            "timeout error on GET /backups",
+        ),
+        (
+            SupervisorConnectionError,
+            "Client error on calling GET /backups",
+            "Client error on calling GET /backups",
+        ),
+        (
+            SupervisorResponseError,
+            "Client error on calling GET /backups",
+            "Client error on calling GET /backups",
+        ),
+        (
+            SupervisorBadRequestError,
+            "Unknown exception thrown when calling GET /backups",
+            "Unknown exception thrown when calling GET /backups",
+        ),
+        (
+            KeyError,
+            "Unknown exception thrown when calling GET /backups",
+            "Unknown exception thrown when calling GET /backups",
+        ),
+    ],
+)
 async def test_async_get_snapshots_logs_error_and_raises(
-    hass: HomeAssistant, supervisor_client, caplog, error
+    hass: HomeAssistant, supervisor_client, caplog, error, error_message, log_message
 ):
     supervisor_client.backups.list.side_effect = error("boom")
     thing = CleanUpSnapshots(hass, None)
-    with pytest.raises(HomeAssistantError, match="Error listing backups"):
+    with pytest.raises(HassioAPIError, match=error_message):
         await thing.async_get_snapshots()
-    assert "Error listing backups from Supervisor" in caplog.text
+    assert log_message in caplog.text
 
 
 async def test_async_remove_snapshots_calls_api_for_stale_snapshots(
@@ -93,18 +130,57 @@ async def test_async_remove_snapshots_calls_api_for_stale_snapshots(
     assert removed_slugs(supervisor_client) == [b.slug for b in backups]
 
 
-@pytest.mark.parametrize("error", [SupervisorError, SupervisorTimeoutError])
+async def test_async_remove_snapshots_warns_and_continues_when_rejected(
+    hass: HomeAssistant, supervisor_client, caplog
+):
+    backups = load_backups()[0:3]
+    supervisor_client.backups.remove_backup.side_effect = [
+        SupervisorBadRequestError("nope"),
+        None,
+        None,
+    ]
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_remove_snapshots(backups)
+    assert removed_slugs(supervisor_client) == [b.slug for b in backups]
+    assert f"Failed to delete snapshot {backups[0].slug}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error, error_message, log_message",
+    [
+        (
+            SupervisorTimeoutError,
+            "Client timeout on DELETE /backups",
+            "timeout error on DELETE /backups",
+        ),
+        (
+            SupervisorConnectionError,
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            SupervisorResponseError,
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            KeyError,
+            "Unknown exception thrown when calling DELETE /backups",
+            "Unknown exception thrown when calling DELETE /backups",
+        ),
+    ],
+)
 async def test_async_remove_snapshots_logs_error_and_raises(
-    hass: HomeAssistant, supervisor_client, caplog, error
+    hass: HomeAssistant, supervisor_client, caplog, error, error_message, log_message
 ):
     backups = load_backups()[0:2]
     supervisor_client.backups.remove_backup.side_effect = error("boom")
     thing = CleanUpSnapshots(hass, {})
-    with pytest.raises(HomeAssistantError, match=backups[0].slug):
+    with pytest.raises(HassioAPIError, match=error_message):
         await thing.async_remove_snapshots(backups)
     # Stops at the first failure.
     assert supervisor_client.backups.remove_backup.await_count == 1
-    assert f"Error removing backup {backups[0].slug}" in caplog.text
+    assert log_message in caplog.text
 
 
 async def test_async_handle_clean_up_call(hass: HomeAssistant, supervisor_client):
@@ -141,7 +217,7 @@ async def test_async_handle_clean_up_call_zero_does_nothing(
     assert "Number of snapshots to keep was zero" in caplog.text
 
 
-async def test_async_handle_clean_up_call_no_backups(
+async def test_async_handle_clean_up_call_empty_list(
     hass: HomeAssistant, supervisor_client, caplog
 ):
     caplog.set_level("INFO")
@@ -151,7 +227,7 @@ async def test_async_handle_clean_up_call_no_backups(
         ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 3})
     )
     supervisor_client.backups.remove_backup.assert_not_awaited()
-    assert "No snapshots found" in caplog.text
+    assert "Backup count below the desired count" in caplog.text
 
 
 async def test_async_handle_clean_up_call_below_count(
@@ -166,10 +242,9 @@ async def test_async_handle_clean_up_call_below_count(
     assert "Backup count below the desired count" in caplog.text
 
 
-async def test_async_handle_clean_up_call_handles_naive_and_offset_dates(
+async def test_async_handle_clean_up_call_adjusts_date_if_tz_missing(
     hass: HomeAssistant, supervisor_client
 ):
-    # 800 is naive (treated as UTC), 801 has a -01:00 offset, 802 is UTC.
     supervisor_client.backups.list.return_value = load_backups(
         "invalid_date_backups.json"
     )
@@ -178,3 +253,37 @@ async def test_async_handle_clean_up_call_handles_naive_and_offset_dates(
         ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 1})
     )
     assert removed_slugs(supervisor_client) == ["skuwe801", "skuwe800"]
+
+
+async def test_async_handle_clean_up_call_none_logs_no_snapshots(
+    hass: HomeAssistant, supervisor_client, caplog
+):
+    caplog.set_level("INFO")
+    supervisor_client.backups.list.return_value = None
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 3})
+    )
+    supervisor_client.backups.remove_backup.assert_not_awaited()
+    assert "No snapshots found" in caplog.text
+
+
+async def test_async_handle_clean_up_call_ignores_offsets_like_before(
+    hass: HomeAssistant, supervisor_client
+):
+    # Matches the pre-migration behaviour: a non-UTC offset is dropped and the
+    # wall-clock time is treated as UTC. "east" is really 2020-09-03T04:00Z
+    # (newer than "utc"), but is sorted as 2020-09-02T23:00Z, so it is removed.
+    supervisor_client.backups.list.return_value = [
+        SimpleNamespace(
+            slug="east", date=datetime.fromisoformat("2020-09-02T23:00:00-05:00")
+        ),
+        SimpleNamespace(
+            slug="utc", date=datetime.fromisoformat("2020-09-03T01:00:00+00:00")
+        ),
+    ]
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 1})
+    )
+    assert removed_slugs(supervisor_client) == ["east"]
