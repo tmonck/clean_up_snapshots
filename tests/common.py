@@ -4,7 +4,7 @@ import json
 from datetime import datetime
 from types import SimpleNamespace
 
-from pytest_homeassistant_custom_component.common import load_fixture
+from pytest_homeassistant.common import load_fixture
 
 
 def load_backups(fixture="backups.json"):
