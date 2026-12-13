@@ -2,24 +2,20 @@
 Support for automating the deletion of snapshots.
 """
 
-import asyncio
 import logging
-import os
+from datetime import timezone
 
-import aiohttp
 import homeassistant.helpers.config_validation as cv
-import pytz
 import voluptuous as vol
-from dateutil.parser import parse
-from dateutil.tz import tzutc
-from homeassistant.components.hassio.handler import HassioAPIError
+from aiohasupervisor import SupervisorError
+from homeassistant.components.hassio import get_supervisor_client
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import aiohttp_client
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.hassio import is_hassio
 from homeassistant.helpers.typing import ConfigType
 
-from .const import BACKUPS_URL_PATH, CONF_ATTR_NAME, DEFAULT_NUM, DOMAIN, SUPERVISOR_URL
+from .const import CONF_ATTR_NAME, DEFAULT_NUM, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,79 +65,48 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     return True
 
 
+def _backup_date(backup):
+    """Return the backup date, treating naive datetimes as UTC."""
+    if backup.date.tzinfo is None:
+        _LOGGER.info(
+            "Naive DateTime found for snapshot %s, treating as UTC", backup.slug
+        )
+        return backup.date.replace(tzinfo=timezone.utc)
+    return backup.date
+
+
 class CleanUpSnapshots:
     def __init__(self, hass, options):
         self._hass = hass
         self._options = options
-        self._headers = {"authorization": "Bearer %s" % os.getenv("SUPERVISOR_TOKEN")}
-        self._client_session = aiohttp_client.async_get_clientsession(hass)
 
     async def async_get_snapshots(self):
         _LOGGER.info("Calling get snapshots")
         try:
-            async with asyncio.timeout(10):
-                resp = await self._client_session.get(
-                    SUPERVISOR_URL + BACKUPS_URL_PATH, headers=self._headers
-                )
-            data = await resp.json()
-            return data["data"]["backups"]
-        except aiohttp.ClientError as err:
-            _LOGGER.error("Client error on calling GET /backups", exc_info=True)
-            raise HassioAPIError("Client error on calling GET /backups %s" % err)
-        except asyncio.TimeoutError:
-            _LOGGER.error("Client timeout error on GET /backups", exc_info=True)
-            raise HassioAPIError("Client timeout on GET /backups")
-        except Exception as err:
-            _LOGGER.error(
-                "Unknown exception thrown when calling GET /backups ", exc_info=True
-            )
-            raise HassioAPIError(
-                "Unknown exception thrown when calling GET /backups %s" % err
-            )
+            return await get_supervisor_client(self._hass).backups.list()
+        except SupervisorError as err:
+            _LOGGER.error("Error listing backups from Supervisor", exc_info=True)
+            raise HomeAssistantError(
+                "Error listing backups from Supervisor: %s" % err
+            ) from err
 
     async def async_remove_snapshots(self, stale_snapshots):
+        client = get_supervisor_client(self._hass)
         for snapshot in stale_snapshots:
-            _LOGGER.info("Attempting to remove snapshot: slug=%s", snapshot["slug"])
-
-            # call hassio API deletion
+            _LOGGER.info("Attempting to remove snapshot: slug=%s", snapshot.slug)
             try:
-                async with asyncio.timeout(10):
-                    resp = await self._client_session.delete(
-                        SUPERVISOR_URL + f"{BACKUPS_URL_PATH}/" + snapshot["slug"],
-                        headers=self._headers,
-                    )
-                res = await resp.json()
-                if res["result"].lower() == "ok":
-                    _LOGGER.info("Deleted snapshot %s", snapshot["slug"])
-                    continue
-                else:
-                    _LOGGER.warning(
-                        "Failed to delete snapshot %s: %s",
-                        snapshot["slug"],
-                        str(resp.status),
-                    )
-
-            except aiohttp.ClientError as err:
-                _LOGGER.error("Client error on calling DELETE /backups", exc_info=True)
-                raise HassioAPIError(
-                    "Client error on calling DELETE /backups/%s %s"
-                    % (snapshot["slug"], err)
-                )
-            except asyncio.TimeoutError:
-                _LOGGER.error("Client timeout error on DELETE /backups", exc_info=True)
-                raise HassioAPIError(
-                    "Client timeout on DELETE /backups/%s" % snapshot["slug"]
-                )
-            except Exception as err:
+                await client.backups.remove_backup(snapshot.slug)
+            except SupervisorError as err:
                 _LOGGER.error(
-                    "Unknown exception thrown when calling DELETE /backups/%s"
-                    % snapshot["slug"],
+                    "Error removing backup %s from Supervisor",
+                    snapshot.slug,
                     exc_info=True,
                 )
-                raise HassioAPIError(
-                    "Unknown exception thrown when calling DELETE /backups/%s %s"
-                    % (snapshot["slug"], err)
-                )
+                raise HomeAssistantError(
+                    "Error removing backup %s from Supervisor: %s"
+                    % (snapshot.slug, err)
+                ) from err
+            _LOGGER.info("Deleted snapshot %s", snapshot.slug)
 
     async def async_handle_clean_up(self, call):
         # Allow the service call override the configuration.
@@ -159,22 +124,14 @@ class CleanUpSnapshots:
         snapshots = await self.async_get_snapshots()
         _LOGGER.debug("Snapshots: %s", snapshots)
 
-        # filter the snapshots
-        if snapshots is not None:
-            if len(snapshots) <= num_to_keep:
-                _LOGGER.info("Backup count below the desired count %d" % num_to_keep)
-                return
-            for snapshot in snapshots:
-                d = parse(snapshot["date"], ignoretz=False)
-                if d.tzinfo is None or d.tzinfo is not tzutc():
-                    _LOGGER.info(
-                        "Naive DateTime found for snapshot %s, setting to UTC...",
-                        snapshot["slug"],
-                    )
-                    snapshot["date"] = d.replace(tzinfo=pytz.utc).isoformat()
-            snapshots.sort(key=lambda item: parse(item["date"]), reverse=True)
-            stale_snapshots = snapshots[num_to_keep:]
-            _LOGGER.debug("Stale Snapshots: %s" % stale_snapshots)
-            await self.async_remove_snapshots(stale_snapshots)
-        else:
+        if not snapshots:
             _LOGGER.info("No snapshots found.")
+            return
+        if len(snapshots) <= num_to_keep:
+            _LOGGER.info("Backup count below the desired count %d" % num_to_keep)
+            return
+
+        snapshots = sorted(snapshots, key=_backup_date, reverse=True)
+        stale_snapshots = snapshots[num_to_keep:]
+        _LOGGER.debug("Stale Snapshots: %s" % stale_snapshots)
+        await self.async_remove_snapshots(stale_snapshots)
