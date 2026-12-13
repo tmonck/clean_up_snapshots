@@ -19,6 +19,7 @@ from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.hassio import is_hassio
 from homeassistant.helpers.typing import ConfigType
+from mashumaro.exceptions import InvalidFieldValue
 
 from .const import CONF_ATTR_NAME, DEFAULT_NUM, DOMAIN
 
@@ -90,8 +91,11 @@ def _is_api_error_response(err):
     handled as an API error, while a non-JSON body (e.g. a plain-text 401)
     raised an aiohttp ClientError. aiohasupervisor only sets a message or a
     keyed subclass when the error body was JSON, so use that to tell them apart.
+    Supervisor always includes a message in its JSON errors, so a JSON error
+    without one cannot occur in practice. error_key only exists in
+    aiohasupervisor >= 0.3.x, hence getattr.
     """
-    return err.error_key is not None or bool(err.args)
+    return getattr(err, "error_key", None) is not None or bool(err.args)
 
 
 class CleanUpSnapshots:
@@ -155,6 +159,12 @@ class CleanUpSnapshots:
                 raise HassioAPIError(
                     "Client error on calling DELETE /backups/%s %s"
                     % (snapshot.slug, err)
+                )
+            except InvalidFieldValue as err:
+                # JSON error body with an unexpected "result" value: master
+                # treated any non-"ok" result as a failed delete and carried on.
+                _LOGGER.warning(
+                    "Failed to delete snapshot %s: %s", snapshot.slug, str(err)
                 )
             except Exception as err:
                 _LOGGER.error(

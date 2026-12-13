@@ -16,9 +16,11 @@ from aiohasupervisor import (
     SupervisorTimeoutError,
 )
 from aiohasupervisor.exceptions import BackupRestoreUnknownError
+from aiohasupervisor.models.base import Response, ResultType
 from homeassistant.components.hassio.handler import HassioAPIError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
+from mashumaro.exceptions import InvalidFieldValue
 
 from custom_components.clean_up_snapshots_service import (
     CleanUpSnapshots,
@@ -154,6 +156,8 @@ async def test_async_remove_snapshots_calls_api_for_stale_snapshots(
         SupervisorServiceUnavailableError("busy"),
         SupervisorError("generic json error"),
         BackupRestoreUnknownError(),
+        # JSON body with a non-"ok", non-"error" result, e.g. {"result": "failed"}
+        InvalidFieldValue("result", ResultType, "failed", Response),
     ],
 )
 async def test_async_remove_snapshots_warns_and_continues_when_rejected(
@@ -325,3 +329,25 @@ async def test_async_handle_clean_up_call_ignores_offsets_like_before(
         ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 1})
     )
     assert removed_slugs(supervisor_client) == ["east"]
+
+
+async def test_is_api_error_response_without_error_key_attribute(
+    hass: HomeAssistant, supervisor_client
+):
+    """Older aiohasupervisor (HA 2025.1) has no error_key attribute."""
+
+    class OldStyleError(SupervisorError):
+        def __getattribute__(self, name):
+            if name == "error_key":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    backups = load_backups()[0:2]
+    supervisor_client.backups.remove_backup.side_effect = [
+        OldStyleError("json error"),
+        OldStyleError(),
+    ]
+    thing = CleanUpSnapshots(hass, {})
+    with pytest.raises(HassioAPIError, match="Client error on calling DELETE"):
+        await thing.async_remove_snapshots(backups)
+    assert supervisor_client.backups.remove_backup.await_count == 2
