@@ -1,21 +1,26 @@
 """Tests of __init__.py"""
 
-import asyncio
-import json
-import os
-from http import HTTPStatus
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import aiohttp
 import pytest
-from dateutil.parser import parse
+from aiohasupervisor import (
+    SupervisorAuthenticationError,
+    SupervisorBadRequestError,
+    SupervisorConnectionError,
+    SupervisorError,
+    SupervisorForbiddenError,
+    SupervisorResponseError,
+    SupervisorServiceUnavailableError,
+    SupervisorTimeoutError,
+)
+from aiohasupervisor.exceptions import BackupRestoreUnknownError
+from aiohasupervisor.models.base import Response, ResultType
 from homeassistant.components.hassio.handler import HassioAPIError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import load_fixture
-from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
-from yarl import URL
+from mashumaro.exceptions import InvalidFieldValue
 
 from custom_components.clean_up_snapshots_service import (
     CleanUpSnapshots,
@@ -23,16 +28,30 @@ from custom_components.clean_up_snapshots_service import (
     async_setup_entry,
 )
 from custom_components.clean_up_snapshots_service.const import (
-    BACKUPS_URL_PATH,
     CONF_ATTR_NAME,
     DEFAULT_NUM,
     DOMAIN,
-    SUPERVISOR_URL,
 )
-from tests.common import setup_supervisor_integration
+from tests.common import load_backups
 
 
-@pytest.mark.asyncio
+@pytest.fixture
+def supervisor_client():
+    """Patch get_supervisor_client and return the mocked client."""
+    client = MagicMock()
+    client.backups.list = AsyncMock(return_value=load_backups())
+    client.backups.remove_backup = AsyncMock(return_value=None)
+    with patch(
+        "custom_components.clean_up_snapshots_service.get_supervisor_client",
+        return_value=client,
+    ):
+        yield client
+
+
+def removed_slugs(client):
+    return [c.args[0] for c in client.backups.remove_backup.await_args_list]
+
+
 @pytest.mark.parametrize("config", [{}])
 async def test_async_setup_always_returns_true(hass: HomeAssistant, config):
     """Test the async setup call"""
@@ -40,16 +59,13 @@ async def test_async_setup_always_returns_true(hass: HomeAssistant, config):
     assert result is True
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("return_value", [(True), (False)])
 async def test_async_setup_entry(hass: HomeAssistant, return_value):
     is_hassio = MagicMock()
     is_hassio.return_value = return_value
-    config_entry_ver = 1
-    num_backups_to_keep = 3
     with patch("custom_components.clean_up_snapshots_service.is_hassio", is_hassio):
         entry = ConfigEntry(
-            version=config_entry_ver,
+            version=1,
             minor_version=0,
             source=None,
             domain=DOMAIN,
@@ -58,290 +74,280 @@ async def test_async_setup_entry(hass: HomeAssistant, return_value):
             subentries_data={},
             unique_id=None,
             discovery_keys=None,
-            options={CONF_ATTR_NAME: num_backups_to_keep},
+            options={CONF_ATTR_NAME: 3},
         )
         result = await async_setup_entry(hass, entry)
     assert result is return_value
 
 
-@pytest.mark.asyncio
-async def test_async_get_snapshots(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-):
-    """Test the async setup entry call"""
-    await setup_supervisor_integration(aioclient_mock)
+async def test_async_get_snapshots(hass: HomeAssistant, supervisor_client):
     thing = CleanUpSnapshots(hass, None)
-    _ = await thing.async_get_snapshots()
-    assert aioclient_mock.call_count == 1
-    method, url, _, headers = aioclient_mock.mock_calls[0]
-    assert method == "GET"
-    assert url == URL(f"%s%s" % (SUPERVISOR_URL, BACKUPS_URL_PATH))
+    result = await thing.async_get_snapshots()
+    supervisor_client.backups.list.assert_awaited_once()
+    assert [b.slug for b in result] == [b.slug for b in load_backups()]
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [SupervisorAuthenticationError, SupervisorForbiddenError, SupervisorError]
+)
+async def test_async_get_snapshots_non_json_error_is_client_error(
+    hass: HomeAssistant, supervisor_client, error
+):
+    # No message: Supervisor's error body was not JSON.
+    supervisor_client.backups.list.side_effect = error()
+    thing = CleanUpSnapshots(hass, None)
+    with pytest.raises(HassioAPIError, match="Client error on calling GET /backups"):
+        await thing.async_get_snapshots()
+
+
 @pytest.mark.parametrize(
     "error, error_message, log_message",
     [
         (
-            asyncio.TimeoutError,
+            SupervisorTimeoutError,
             "Client timeout on GET /backups",
             "timeout error on GET /backups",
         ),
         (
-            aiohttp.ClientError,
+            SupervisorConnectionError,
             "Client error on calling GET /backups",
             "Client error on calling GET /backups",
         ),
         (
-            Exception,
+            SupervisorResponseError,
+            "Client error on calling GET /backups",
+            "Client error on calling GET /backups",
+        ),
+        (
+            SupervisorBadRequestError,
+            "Unknown exception thrown when calling GET /backups",
+            "Unknown exception thrown when calling GET /backups",
+        ),
+        (
+            KeyError,
             "Unknown exception thrown when calling GET /backups",
             "Unknown exception thrown when calling GET /backups",
         ),
     ],
 )
-async def test_async_get_snapshots_logs_timeout_error_and_raises(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    caplog,
-    error,
-    error_message,
-    log_message,
+async def test_async_get_snapshots_logs_error_and_raises(
+    hass: HomeAssistant, supervisor_client, caplog, error, error_message, log_message
 ):
-    headers = {"authorization": "Bearer %s" % None}
-    aioclient_mock.get(
-        "http://supervisor/backups",
-        exc=error,
-        headers=headers,
-    )
+    supervisor_client.backups.list.side_effect = error("boom")
     thing = CleanUpSnapshots(hass, None)
-    try:
-        _ = await thing.async_get_snapshots()
-    except HassioAPIError as err:
-        assert err is not None
-        assert error_message in str(err)
-    assert aioclient_mock.call_count == 1
-    method, url, _, headers = aioclient_mock.mock_calls[0]
-    assert method == "GET"
-    assert url == URL(f"%s%s" % (SUPERVISOR_URL, BACKUPS_URL_PATH))
-    for record in caplog.records:
-        if record.levelname == "ERROR":
-            assert log_message in caplog.text
+    with pytest.raises(HassioAPIError, match=error_message):
+        await thing.async_get_snapshots()
+    assert log_message in caplog.text
 
 
-@pytest.mark.asyncio
-async def test_async_remove_snapshots_makes_api_call_for_stale_snapshots(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+async def test_async_remove_snapshots_calls_api_for_stale_snapshots(
+    hass: HomeAssistant, supervisor_client
 ):
-    backups = json.loads(load_fixture("backups.json"))["data"]["backups"][0:3]
-    backup_slugs = []
-    for backup in backups:
-        backup_slugs.append(backup["slug"])
-    await setup_supervisor_integration(aioclient_mock, backup_slugs)
+    backups = load_backups()[0:3]
     thing = CleanUpSnapshots(hass, None)
     await thing.async_remove_snapshots(backups)
-    # Assert we only call for the backups that are passed
-    assert aioclient_mock.call_count == len(backups)
-    # All the calls should be a delete verb.
-    for mock_call in aioclient_mock.mock_calls:
-        method, _, _, _ = mock_call
-        assert method == "DELETE"
+    assert removed_slugs(supervisor_client) == [b.slug for b in backups]
 
 
-@pytest.mark.asyncio
-async def test_async_remove_snapshots_logs_warning_when_delete_fails(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, caplog
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        SupervisorBadRequestError("nope"),
+        SupervisorServiceUnavailableError("busy"),
+        SupervisorError("generic json error"),
+        BackupRestoreUnknownError(),
+        # JSON body with a non-"ok", non-"error" result, e.g. {"result": "failed"}
+        InvalidFieldValue("result", ResultType, "failed", Response),
+    ],
+)
+async def test_async_remove_snapshots_warns_and_continues_when_rejected(
+    hass: HomeAssistant, supervisor_client, caplog, rejection
 ):
-    headers = {"authorization": "Bearer %s" % None}
-    backups = [json.loads(load_fixture("backups.json"))["data"]["backups"][0]]
-    url = f"http://supervisor/backups/%s" % backups[0]["slug"]
-    aioclient_mock.delete(
-        url, json={"result": "failed"}, status=HTTPStatus.BAD_REQUEST, headers=headers
-    )
-    thing = CleanUpSnapshots(hass, None)
+    # Supervisor answered with a JSON error body: warn and carry on, like master.
+    backups = load_backups()[0:3]
+    supervisor_client.backups.remove_backup.side_effect = [rejection, None, None]
+    thing = CleanUpSnapshots(hass, {})
     await thing.async_remove_snapshots(backups)
-    # Assert we only call for the backups that are passed
-    assert aioclient_mock.call_count == len(backups)
-    # All the calls should be a delete verb.
-    for mock_call in aioclient_mock.mock_calls:
-        method, _, _, _ = mock_call
-        assert method == "DELETE"
-
-    for record in caplog.records:
-        if record.levelname == "WARNING":
-            assert f"Failed to delete snapshot %s" % backups[0]["slug"] in caplog.text
+    assert removed_slugs(supervisor_client) == [b.slug for b in backups]
+    assert f"Failed to delete snapshot {backups[0].slug}" in caplog.text
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error, error_message, log_message",
     [
         (
-            asyncio.TimeoutError,
+            SupervisorTimeoutError("boom"),
             "Client timeout on DELETE /backups",
             "timeout error on DELETE /backups",
         ),
         (
-            aiohttp.ClientError,
+            SupervisorConnectionError("boom"),
             "Client error on calling DELETE /backups",
             "Client error on calling DELETE /backups",
         ),
         (
-            Exception,
+            SupervisorResponseError("boom"),
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            SupervisorAuthenticationError(),
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            SupervisorForbiddenError(),
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            SupervisorError(),
+            "Client error on calling DELETE /backups",
+            "Client error on calling DELETE /backups",
+        ),
+        (
+            KeyError("boom"),
             "Unknown exception thrown when calling DELETE /backups",
             "Unknown exception thrown when calling DELETE /backups",
         ),
     ],
 )
 async def test_async_remove_snapshots_logs_error_and_raises(
-    hass: HomeAssistant,
-    aioclient_mock: AiohttpClientMocker,
-    caplog,
-    error,
-    error_message,
-    log_message,
+    hass: HomeAssistant, supervisor_client, caplog, error, error_message, log_message
 ):
-    headers = {"authorization": "Bearer %s" % None}
-    backups = [json.loads(load_fixture("backups.json"))["data"]["backups"][0]]
-    url = f"http://supervisor/backups/%s" % backups[0]["slug"]
-    aioclient_mock.delete(
-        url,
-        json={"result": "failed"},
-        exc=error,
-        status=HTTPStatus.BAD_REQUEST,
-        headers=headers,
+    backups = load_backups()[0:2]
+    supervisor_client.backups.remove_backup.side_effect = error
+    thing = CleanUpSnapshots(hass, {})
+    with pytest.raises(HassioAPIError, match=error_message):
+        await thing.async_remove_snapshots(backups)
+    # Stops at the first failure.
+    assert supervisor_client.backups.remove_backup.await_count == 1
+    assert log_message in caplog.text
+
+
+async def test_async_handle_clean_up_call(hass: HomeAssistant, supervisor_client):
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 3})
+    )
+    # Fixture has 7 backups, oldest first; the 4 oldest are removed.
+    assert sorted(removed_slugs(supervisor_client)) == [
+        "skuwe800",
+        "skuwe801",
+        "skuwe802",
+        "skuwe803",
+    ]
+
+
+async def test_async_handle_clean_up_call_uses_configured_value(
+    hass: HomeAssistant, supervisor_client
+):
+    thing = CleanUpSnapshots(hass, {CONF_ATTR_NAME: 5})
+    await thing.async_handle_clean_up(ServiceCall(hass, DOMAIN, "clean_up"))
+    assert sorted(removed_slugs(supervisor_client)) == ["skuwe800", "skuwe801"]
+
+
+async def test_async_handle_clean_up_call_zero_does_nothing(
+    hass: HomeAssistant, supervisor_client, caplog
+):
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: DEFAULT_NUM})
+    )
+    supervisor_client.backups.list.assert_not_awaited()
+    supervisor_client.backups.remove_backup.assert_not_awaited()
+    assert "Number of snapshots to keep was zero" in caplog.text
+
+
+async def test_async_handle_clean_up_call_empty_list(
+    hass: HomeAssistant, supervisor_client, caplog
+):
+    caplog.set_level("INFO")
+    supervisor_client.backups.list.return_value = []
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 3})
+    )
+    supervisor_client.backups.remove_backup.assert_not_awaited()
+    assert "Backup count below the desired count" in caplog.text
+
+
+async def test_async_handle_clean_up_call_below_count(
+    hass: HomeAssistant, supervisor_client, caplog
+):
+    caplog.set_level("INFO")
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 7})
+    )
+    supervisor_client.backups.remove_backup.assert_not_awaited()
+    assert "Backup count below the desired count" in caplog.text
+
+
+async def test_async_handle_clean_up_call_adjusts_date_if_tz_missing(
+    hass: HomeAssistant, supervisor_client
+):
+    supervisor_client.backups.list.return_value = load_backups(
+        "invalid_date_backups.json"
     )
     thing = CleanUpSnapshots(hass, {})
-    try:
-        _ = await thing.async_remove_snapshots(backups)
-    except HassioAPIError as err:
-        assert err is not None
-        assert error_message in str(err)
-    assert aioclient_mock.call_count == 1
-    method, url, _, headers = aioclient_mock.mock_calls[0]
-    assert method == "DELETE"
-    for record in caplog.records:
-        if record.levelname == "ERROR":
-            assert log_message in caplog.text
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 1})
+    )
+    assert removed_slugs(supervisor_client) == ["skuwe801", "skuwe800"]
 
 
-@pytest.mark.asyncio
-async def test_async_handle_clean_up_call(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+async def test_async_handle_clean_up_call_none_logs_no_snapshots(
+    hass: HomeAssistant, supervisor_client, caplog
 ):
-    num_backups_to_keep = 3
-    mock_get_snapshots = AsyncMock()
-    backups = json.loads(load_fixture("backups.json"))["data"]["backups"]
-    mock_get_snapshots.return_value = backups
-    backups.sort(key=lambda item: parse(item["date"]), reverse=True)
-    backup_slugs = []
-    for backup in backups[3:]:
-        backup_slugs.append(backup["slug"])
-    await setup_supervisor_integration(aioclient_mock, backup_slugs)
-    with patch.object(CleanUpSnapshots, "async_get_snapshots", mock_get_snapshots):
-        thing = CleanUpSnapshots(hass, {})
-        call = ServiceCall(
-            hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: num_backups_to_keep}
-        )
-        await thing.async_handle_clean_up(call)
-    assert aioclient_mock.call_count == len(backup_slugs)
+    caplog.set_level("INFO")
+    supervisor_client.backups.list.return_value = None
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 3})
+    )
+    supervisor_client.backups.remove_backup.assert_not_awaited()
+    assert "No snapshots found" in caplog.text
 
 
-@pytest.mark.asyncio
-async def test_async_handle_clean_up_call_uses_configured_value(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+async def test_async_handle_clean_up_call_ignores_offsets_like_before(
+    hass: HomeAssistant, supervisor_client
 ):
-    mock_get_snapshots = AsyncMock()
-    backups = json.loads(load_fixture("backups.json"))["data"]["backups"]
-    mock_get_snapshots.return_value = backups
-    num_backups_to_keep = 3
-    backups.sort(key=lambda item: parse(item["date"]), reverse=True)
-    backup_slugs = []
-    for backup in backups[3:]:
-        backup_slugs.append(backup["slug"])
-    await setup_supervisor_integration(aioclient_mock, backup_slugs)
-    with patch.object(CleanUpSnapshots, "async_get_snapshots", mock_get_snapshots):
-        thing = CleanUpSnapshots(hass, {CONF_ATTR_NAME: num_backups_to_keep})
-        call = ServiceCall(hass, DOMAIN, "clean_up")
-        await thing.async_handle_clean_up(call)
-    assert aioclient_mock.call_count == len(backup_slugs)
+    # Matches the pre-migration behaviour: a non-UTC offset is dropped and the
+    # wall-clock time is treated as UTC. "east" is really 2020-09-03T04:00Z
+    # (newer than "utc"), but is sorted as 2020-09-02T23:00Z, so it is removed.
+    supervisor_client.backups.list.return_value = [
+        SimpleNamespace(
+            slug="east", date=datetime.fromisoformat("2020-09-02T23:00:00-05:00")
+        ),
+        SimpleNamespace(
+            slug="utc", date=datetime.fromisoformat("2020-09-03T01:00:00+00:00")
+        ),
+    ]
+    thing = CleanUpSnapshots(hass, {})
+    await thing.async_handle_clean_up(
+        ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: 1})
+    )
+    assert removed_slugs(supervisor_client) == ["east"]
 
 
-@pytest.mark.asyncio
-async def test_async_handle_clean_up_call_only_logs_once(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, caplog
+async def test_is_api_error_response_without_error_key_attribute(
+    hass: HomeAssistant, supervisor_client
 ):
-    mock_get_snapshots = AsyncMock()
-    with patch.object(CleanUpSnapshots, "async_get_snapshots", mock_get_snapshots):
-        thing = CleanUpSnapshots(hass, {})
-        call = ServiceCall(hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: DEFAULT_NUM})
-        await thing.async_handle_clean_up(call)
-    assert aioclient_mock.call_count == 0
-    assert mock_get_snapshots.call_count == 0
-    for record in caplog.records:
-        if record.levelname == "INFO":
-            assert (
-                "Number of snapshots to keep was zero which is default so no snapshots will be removed"
-                in caplog.text
-            )
+    """Older aiohasupervisor (HA 2025.1) has no error_key attribute."""
 
+    class OldStyleError(SupervisorError):
+        def __getattribute__(self, name):
+            if name == "error_key":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
 
-@pytest.mark.asyncio
-async def test_async_handle_clean_up_call_only_logs_when_backups_none(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, caplog
-):
-    mock_get_snapshots = AsyncMock()
-    mock_get_snapshots.return_value = None
-    num_backups_to_keep = 3
-    with patch.object(CleanUpSnapshots, "async_get_snapshots", mock_get_snapshots):
-        thing = CleanUpSnapshots(hass, {})
-        call = ServiceCall(
-            hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: num_backups_to_keep}
-        )
-        await thing.async_handle_clean_up(call)
-    assert aioclient_mock.call_count == 0
-    assert mock_get_snapshots.call_count == 1
-    for record in caplog.records:
-        if record.levelname == "INFO":
-            assert "No snapshots found" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_async_handle_clean_up_call_only_logs(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, caplog
-):
-    mock_get_snapshots = AsyncMock()
-    mock_get_snapshots.return_value = []
-    num_backups_to_keep = 3
-    with patch.object(CleanUpSnapshots, "async_get_snapshots", mock_get_snapshots):
-        thing = CleanUpSnapshots(hass, {})
-        call = ServiceCall(
-            hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: num_backups_to_keep}
-        )
-        await thing.async_handle_clean_up(call)
-    assert aioclient_mock.call_count == 0
-    for record in caplog.records:
-        if record.levelname == "INFO":
-            assert "Backup count below the desired count" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_async_handle_clean_up_call_adjusts_date_if_tz_missing(
-    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
-):
-    num_backups_to_keep = 1
-    mock_get_snapshots = AsyncMock()
-    backups = json.loads(load_fixture("invalid_date_backups.json"))["data"]["backups"]
-    mock_get_snapshots.return_value = backups
-    backups.sort(key=lambda item: parse(item["date"], ignoretz=True), reverse=True)
-    backup_slugs = []
-    for backup in backups:
-        backup_slugs.append(backup["slug"])
-    await setup_supervisor_integration(aioclient_mock, backup_slugs)
-    with patch.object(CleanUpSnapshots, "async_get_snapshots", mock_get_snapshots):
-        thing = CleanUpSnapshots(hass, {})
-        call = ServiceCall(
-            hass, DOMAIN, "clean_up", {CONF_ATTR_NAME: num_backups_to_keep}
-        )
-        await thing.async_handle_clean_up(call)
-    assert aioclient_mock.call_count == 2
-    assert mock_get_snapshots.call_count == num_backups_to_keep
+    backups = load_backups()[0:2]
+    supervisor_client.backups.remove_backup.side_effect = [
+        OldStyleError("json error"),
+        OldStyleError(),
+    ]
+    thing = CleanUpSnapshots(hass, {})
+    with pytest.raises(HassioAPIError, match="Client error on calling DELETE"):
+        await thing.async_remove_snapshots(backups)
+    assert supervisor_client.backups.remove_backup.await_count == 2

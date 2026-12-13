@@ -2,24 +2,26 @@
 Support for automating the deletion of snapshots.
 """
 
-import asyncio
 import logging
-import os
+from datetime import timedelta, timezone
 
-import aiohttp
 import homeassistant.helpers.config_validation as cv
-import pytz
 import voluptuous as vol
-from dateutil.parser import parse
-from dateutil.tz import tzutc
+from aiohasupervisor import (
+    SupervisorConnectionError,
+    SupervisorError,
+    SupervisorResponseError,
+    SupervisorTimeoutError,
+)
+from homeassistant.components.hassio import get_supervisor_client
 from homeassistant.components.hassio.handler import HassioAPIError
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import aiohttp_client
 from homeassistant.helpers.hassio import is_hassio
 from homeassistant.helpers.typing import ConfigType
+from mashumaro.exceptions import InvalidFieldValue
 
-from .const import BACKUPS_URL_PATH, CONF_ATTR_NAME, DEFAULT_NUM, DOMAIN, SUPERVISOR_URL
+from .const import CONF_ATTR_NAME, DEFAULT_NUM, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,28 +71,59 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     return True
 
 
+def _sort_key(backup):
+    """Sort key matching the pre-migration behaviour.
+
+    Dates that are not UTC have their tzinfo replaced with UTC (the wall-clock
+    time is kept and any offset is ignored), as the old dateutil code did.
+    """
+    if backup.date.utcoffset() != timedelta(0):
+        _LOGGER.info(
+            "Naive DateTime found for snapshot %s, setting to UTC...", backup.slug
+        )
+    return backup.date.replace(tzinfo=timezone.utc)
+
+
+def _is_api_error_response(err):
+    """Return True if Supervisor sent a JSON error body.
+
+    The pre-migration code read every response as JSON: a JSON error was
+    handled as an API error, while a non-JSON body (e.g. a plain-text 401)
+    raised an aiohttp ClientError. aiohasupervisor only sets a message or a
+    keyed subclass when the error body was JSON, so use that to tell them apart.
+    Supervisor always includes a message in its JSON errors, so a JSON error
+    without one cannot occur in practice. error_key only exists in
+    aiohasupervisor >= 0.3.x, hence getattr.
+    """
+    return getattr(err, "error_key", None) is not None or bool(err.args)
+
+
 class CleanUpSnapshots:
     def __init__(self, hass, options):
         self._hass = hass
         self._options = options
-        self._headers = {"authorization": "Bearer %s" % os.getenv("SUPERVISOR_TOKEN")}
-        self._client_session = aiohttp_client.async_get_clientsession(hass)
 
     async def async_get_snapshots(self):
         _LOGGER.info("Calling get snapshots")
         try:
-            async with asyncio.timeout(10):
-                resp = await self._client_session.get(
-                    SUPERVISOR_URL + BACKUPS_URL_PATH, headers=self._headers
-                )
-            data = await resp.json()
-            return data["data"]["backups"]
-        except aiohttp.ClientError as err:
-            _LOGGER.error("Client error on calling GET /backups", exc_info=True)
-            raise HassioAPIError("Client error on calling GET /backups %s" % err)
-        except asyncio.TimeoutError:
+            return await get_supervisor_client(self._hass).backups.list()
+        except SupervisorTimeoutError:
             _LOGGER.error("Client timeout error on GET /backups", exc_info=True)
             raise HassioAPIError("Client timeout on GET /backups")
+        except (SupervisorConnectionError, SupervisorResponseError) as err:
+            _LOGGER.error("Client error on calling GET /backups", exc_info=True)
+            raise HassioAPIError("Client error on calling GET /backups %s" % err)
+        except SupervisorError as err:
+            if _is_api_error_response(err):
+                _LOGGER.error(
+                    "Unknown exception thrown when calling GET /backups ",
+                    exc_info=True,
+                )
+                raise HassioAPIError(
+                    "Unknown exception thrown when calling GET /backups %s" % err
+                )
+            _LOGGER.error("Client error on calling GET /backups", exc_info=True)
+            raise HassioAPIError("Client error on calling GET /backups %s" % err)
         except Exception as err:
             _LOGGER.error(
                 "Unknown exception thrown when calling GET /backups ", exc_info=True
@@ -101,46 +134,47 @@ class CleanUpSnapshots:
 
     async def async_remove_snapshots(self, stale_snapshots):
         for snapshot in stale_snapshots:
-            _LOGGER.info("Attempting to remove snapshot: slug=%s", snapshot["slug"])
+            _LOGGER.info("Attempting to remove snapshot: slug=%s", snapshot.slug)
 
             # call hassio API deletion
             try:
-                async with asyncio.timeout(10):
-                    resp = await self._client_session.delete(
-                        SUPERVISOR_URL + f"{BACKUPS_URL_PATH}/" + snapshot["slug"],
-                        headers=self._headers,
-                    )
-                res = await resp.json()
-                if res["result"].lower() == "ok":
-                    _LOGGER.info("Deleted snapshot %s", snapshot["slug"])
-                    continue
-                else:
+                client = get_supervisor_client(self._hass)
+                await client.backups.remove_backup(snapshot.slug)
+                _LOGGER.info("Deleted snapshot %s", snapshot.slug)
+            except SupervisorTimeoutError:
+                _LOGGER.error("Client timeout error on DELETE /backups", exc_info=True)
+                raise HassioAPIError(
+                    "Client timeout on DELETE /backups/%s" % snapshot.slug
+                )
+            except SupervisorError as err:
+                if not isinstance(
+                    err, (SupervisorConnectionError, SupervisorResponseError)
+                ) and _is_api_error_response(err):
+                    # Supervisor answered with a JSON error: log and carry on.
                     _LOGGER.warning(
-                        "Failed to delete snapshot %s: %s",
-                        snapshot["slug"],
-                        str(resp.status),
+                        "Failed to delete snapshot %s: %s", snapshot.slug, str(err)
                     )
-
-            except aiohttp.ClientError as err:
+                    continue
                 _LOGGER.error("Client error on calling DELETE /backups", exc_info=True)
                 raise HassioAPIError(
                     "Client error on calling DELETE /backups/%s %s"
-                    % (snapshot["slug"], err)
+                    % (snapshot.slug, err)
                 )
-            except asyncio.TimeoutError:
-                _LOGGER.error("Client timeout error on DELETE /backups", exc_info=True)
-                raise HassioAPIError(
-                    "Client timeout on DELETE /backups/%s" % snapshot["slug"]
+            except InvalidFieldValue as err:
+                # JSON error body with an unexpected "result" value: master
+                # treated any non-"ok" result as a failed delete and carried on.
+                _LOGGER.warning(
+                    "Failed to delete snapshot %s: %s", snapshot.slug, str(err)
                 )
             except Exception as err:
                 _LOGGER.error(
                     "Unknown exception thrown when calling DELETE /backups/%s"
-                    % snapshot["slug"],
+                    % snapshot.slug,
                     exc_info=True,
                 )
                 raise HassioAPIError(
                     "Unknown exception thrown when calling DELETE /backups/%s %s"
-                    % (snapshot["slug"], err)
+                    % (snapshot.slug, err)
                 )
 
     async def async_handle_clean_up(self, call):
@@ -164,15 +198,7 @@ class CleanUpSnapshots:
             if len(snapshots) <= num_to_keep:
                 _LOGGER.info("Backup count below the desired count %d" % num_to_keep)
                 return
-            for snapshot in snapshots:
-                d = parse(snapshot["date"], ignoretz=False)
-                if d.tzinfo is None or d.tzinfo is not tzutc():
-                    _LOGGER.info(
-                        "Naive DateTime found for snapshot %s, setting to UTC...",
-                        snapshot["slug"],
-                    )
-                    snapshot["date"] = d.replace(tzinfo=pytz.utc).isoformat()
-            snapshots.sort(key=lambda item: parse(item["date"]), reverse=True)
+            snapshots = sorted(snapshots, key=_sort_key, reverse=True)
             stale_snapshots = snapshots[num_to_keep:]
             _LOGGER.debug("Stale Snapshots: %s" % stale_snapshots)
             await self.async_remove_snapshots(stale_snapshots)
